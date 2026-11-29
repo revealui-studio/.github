@@ -6,6 +6,7 @@ const {
   DEFAULT_THRESHOLD,
   jaccard,
   pickDuplicate,
+  resolvePullRequest,
   run,
   SKIP_LABEL,
 } = require('./duplicate-open-pr.cjs');
@@ -249,5 +250,86 @@ describe('run', () => {
       core.lines.some((line) => line[0] === 'fail'),
       false,
     );
+  });
+});
+
+describe('resolvePullRequest', () => {
+  const sha = 'a'.repeat(40);
+  const core = { info() {}, setFailed() {} };
+  const repoCtx = { owner: 'RevealUIStudio', repo: 'agency' };
+  function gh(prs) {
+    return {
+      rest: {
+        pulls: {
+          async get({ pull_number }) {
+            return { data: prs[pull_number] };
+          },
+        },
+      },
+    };
+  }
+  function relay(overrides = {}) {
+    return {
+      event: 'pull_request',
+      head_sha: sha,
+      head_repository: { full_name: 'RevealUIStudio/agency' },
+      pull_requests: [{ number: 7 }],
+      ...overrides,
+    };
+  }
+  const openPr = {
+    number: 7,
+    state: 'open',
+    head: { sha, repo: { full_name: 'RevealUIStudio/agency' } },
+  };
+
+  it('uses the payload pull_request when present', async () => {
+    const pr = { number: 3 };
+    const got = await resolvePullRequest({
+      github: gh({}),
+      context: { payload: { pull_request: pr } },
+      ...repoCtx,
+      core,
+    });
+    assert.equal(got, pr);
+  });
+
+  it('resolves a relay run to the open PR at its exact head', async () => {
+    const got = await resolvePullRequest({
+      github: gh({ 7: openPr }),
+      context: { payload: { workflow_run: relay() } },
+      ...repoCtx,
+      core,
+    });
+    assert.equal(got.number, 7);
+  });
+
+  it('skips when the PR head moved past the relay head', async () => {
+    const moved = { ...openPr, head: { ...openPr.head, sha: 'b'.repeat(40) } };
+    const got = await resolvePullRequest({
+      github: gh({ 7: moved }),
+      context: { payload: { workflow_run: relay() } },
+      ...repoCtx,
+      core,
+    });
+    assert.equal(got, null);
+  });
+
+  it('skips fork heads, closed PRs and non pull_request relay runs', async () => {
+    const cases = [
+      [relay({ head_repository: { full_name: 'someone/agency' } }), { 7: openPr }],
+      [relay(), { 7: { ...openPr, state: 'closed' } }],
+      [relay({ event: 'push' }), { 7: openPr }],
+      [relay({ pull_requests: [] }), { 7: openPr }],
+    ];
+    for (const [wr, prs] of cases) {
+      const got = await resolvePullRequest({
+        github: gh(prs),
+        context: { payload: { workflow_run: wr } },
+        ...repoCtx,
+        core,
+      });
+      assert.equal(got, null);
+    }
   });
 });
