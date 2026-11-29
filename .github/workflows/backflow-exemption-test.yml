@@ -1,0 +1,25 @@
+name: backflow exemption tests
+
+# Job name is the status check a ruleset can require: backflow-current-exemption.
+# Runs on pull requests into main (and on every other pull request, plus pushes
+# to main) so the predicate stays covered before promotion.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backflow-current-exemption:
+    name: backflow-current-exemption
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Exemption predicate
+        run: bash scripts/backflow-current-exemption.test.sh
