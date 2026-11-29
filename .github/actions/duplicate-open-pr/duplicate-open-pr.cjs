@@ -99,6 +99,51 @@ async function defaultListOpenPrs(github, owner, repo, base) {
   });
 }
 
+/**
+ * The pull request this run is about.
+ *
+ * A pull_request style event carries it in the payload. A workflow_run event
+ * (from an unprivileged PR event relay) does not, so it is resolved from the
+ * relay run: same-repo heads only, and only an open PR whose head is exactly
+ * the relay run's head sha. Anything else resolves to null and the run skips.
+ */
+async function resolvePullRequest({ github, context, owner, repo, core }) {
+  const payload = (context && context.payload) || {};
+  if (payload.pull_request) return payload.pull_request;
+  const wr = payload.workflow_run;
+  if (!wr || wr.event !== 'pull_request') return null;
+  const fullName = owner + '/' + repo;
+  if (!wr.head_repository || wr.head_repository.full_name !== fullName) {
+    core.info('Relay run head is not in this repository; skip.');
+    return null;
+  }
+  const headSha = typeof wr.head_sha === 'string' ? wr.head_sha : '';
+  if (!/^[0-9a-f]{40}$/.test(headSha)) return null;
+  const numbers = [];
+  for (const item of Array.isArray(wr.pull_requests) ? wr.pull_requests : []) {
+    if (item && Number.isSafeInteger(item.number) && item.number > 0) numbers.push(item.number);
+  }
+  const matches = [];
+  for (const number of [...new Set(numbers)]) {
+    const { data } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+    if (
+      data &&
+      data.state === 'open' &&
+      data.head &&
+      data.head.sha === headSha &&
+      data.head.repo &&
+      data.head.repo.full_name === fullName
+    ) {
+      matches.push(data);
+    }
+  }
+  if (matches.length !== 1) {
+    core.info('Relay run resolved to ' + String(matches.length) + ' open PRs at its head; skip.');
+    return null;
+  }
+  return matches[0];
+}
+
 async function run({
   github,
   context,
@@ -110,17 +155,17 @@ async function run({
   if (!core || typeof core.info !== 'function' || typeof core.setFailed !== 'function') {
     throw new Error('run() requires core.info and core.setFailed');
   }
-  const pr = context && context.payload && context.payload.pull_request;
-  if (!pr) {
-    core.info('No pull_request in payload; skip.');
-    return { skipped: true, reason: 'no-pull-request' };
-  }
-  const repoCtx = context.repo || {};
+  const repoCtx = (context && context.repo) || {};
   const owner = repoCtx.owner;
   const repo = repoCtx.repo;
   if (!owner || !repo) {
     core.setFailed('Missing context.repo.owner/repo');
     return { skipped: true, reason: 'no-repo' };
+  }
+  const pr = await resolvePullRequest({ github, context, owner, repo, core });
+  if (!pr) {
+    core.info('No pull_request in payload; skip.');
+    return { skipped: true, reason: 'no-pull-request' };
   }
 
   const floor =
@@ -205,5 +250,6 @@ module.exports = {
   DEFAULT_THRESHOLD,
   jaccard,
   pickDuplicate,
+  resolvePullRequest,
   run,
 };

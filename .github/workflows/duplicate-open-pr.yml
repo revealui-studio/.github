@@ -1,24 +1,35 @@
 name: duplicate-open-pr
 
 # Thin caller for THIS repo. Other fleet repos pin the composite action SHA.
-# pull_request_target + no head checkout: the gate must run from the base
-# branch so Cursor snowflake branches still hit it.
+# Triggered by workflow_run of the unprivileged PR Event Relay, so it runs from
+# the default branch (a base-loaded PR trigger is blocked by default from
+# Dec 2, 2026). Cursor snowflake branches still hit it. The action resolves
+# the open same-repo PR at the relay run's exact head through the API and
+# never checks out PR code.
 
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize]
+  workflow_run:
+    workflows: [PR Event Relay]
+    types: [completed]
 
 permissions:
   contents: read
   pull-requests: write
 
+concurrency:
+  group: duplicate-open-pr-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
 jobs:
   duplicate-open-pr:
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - uses: ./.github/actions/duplicate-open-pr

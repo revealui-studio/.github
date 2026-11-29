@@ -5,8 +5,15 @@
 #   secrets:
 #     client_leak_patterns: ${{ secrets.CLIENT_LEAK_PATTERNS }}
 #
-# Pass only that one secret. Do not use `secrets: inherit`: these events include
-# pull_request_target, and no other secret is needed here.
+# Pass only that one secret. Do not use `secrets: inherit`; no other secret is
+# needed here.
+#
+# Pull request bodies: callers trigger on `workflow_run` of their unprivileged
+# "PR Event Relay" workflow (a base-loaded PR trigger is blocked by default from
+# Dec 2, 2026). That event carries no body, so both jobs resolve the open PR at
+# the relay run's exact head through the API (fork heads by head ref) and read
+# its body as data. Because the relay fires on every PR event, each notice
+# carries a body hash marker and is posted once per distinct body.
 #
 # Two jobs:
 #   scan  - gitleaks with the consumer repo's `.gitleaks.issues.toml` (non-name
@@ -83,15 +90,46 @@ jobs:
             const { spawnSync } = require('node:child_process');
             const path = require('node:path');
 
+            // A workflow_run event (from the caller's unprivileged PR event
+            // relay) carries no body. Resolve the open PR at the relay run's
+            // exact head through the API and read its body as data.
+            async function relayPullRequest() {
+              const wr = context.payload.workflow_run;
+              if (!wr || wr.event !== 'pull_request') return null;
+              const headSha = String(wr.head_sha || '');
+              if (!/^[0-9a-f]{40}$/.test(headSha)) return null;
+              const { owner, repo } = context.repo;
+              let candidates = [];
+              for (const item of wr.pull_requests || []) {
+                const { data } = await github.rest.pulls.get({ owner, repo, pull_number: item.number });
+                candidates.push(data);
+              }
+              const headOwner = wr.head_repository?.owner?.login;
+              if (candidates.length === 0 && headOwner && wr.head_branch) {
+                // Fork heads are not listed on the run; find them by head ref.
+                candidates = await github.paginate(github.rest.pulls.list, {
+                  owner, repo, state: 'open', head: `${headOwner}:${wr.head_branch}`, per_page: 100,
+                });
+              }
+              const matches = candidates.filter((pr) => pr && pr.state === 'open' && pr.head?.sha === headSha);
+              if (matches.length !== 1) {
+                core.info(`Relay run resolved to ${matches.length} open PRs at its head; nothing to scan.`);
+                return null;
+              }
+              return matches[0];
+            }
+            const relayPr = context.payload.workflow_run ? await relayPullRequest() : null;
             // Read body via context API — no shell interpolation of user input.
             const body =
               context.payload.comment?.body
               ?? context.payload.issue?.body
               ?? context.payload.pull_request?.body
+              ?? relayPr?.body
               ?? '';
             const issueNumber =
               context.payload.issue?.number
-              ?? context.payload.pull_request?.number;
+              ?? context.payload.pull_request?.number
+              ?? relayPr?.number;
 
             if (!body || !issueNumber) {
               core.info('No body or issue number — nothing to scan.');
@@ -132,7 +170,14 @@ jobs:
             }
 
             const rules = [...new Set(findings.map(f => f.RuleID))].slice(0, 8);
+            // A relay fires on every PR event, so post one notice per distinct body.
+            const marker = `<!-- issue-leak-scan:gitleaks:${require('node:crypto').createHash('sha256').update(body).digest('hex').slice(0, 16)} -->`;
+            const prior = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner, repo: context.repo.repo, issue_number: issueNumber, per_page: 100,
+            });
+            const alreadyNoted = prior.some((c) => typeof c.body === 'string' && c.body.includes(marker));
             const commentBody = [
+              marker,
               '> [!CAUTION]',
               '> **Possible sensitive content detected.**',
               '',
@@ -147,12 +192,14 @@ jobs:
               '_Triggered by shared issue-leak-scan reusable workflow (rules in `.gitleaks.issues.toml`)._',
             ].join('\n');
 
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: issueNumber,
-              body: commentBody,
-            });
+            if (!alreadyNoted) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issueNumber,
+                body: commentBody,
+              });
+            }
 
             // Best-effort label add; idempotent — repeated runs won't duplicate.
             try {
@@ -204,15 +251,51 @@ jobs:
         with:
           script: |
             const fs = require('node:fs');
+            // A workflow_run event (from the caller's unprivileged PR event
+            // relay) carries no body. Resolve the open PR at the relay run's
+            // exact head through the API and read its body as data.
+            async function relayPullRequest() {
+              const wr = context.payload.workflow_run;
+              if (!wr || wr.event !== 'pull_request') return null;
+              const headSha = String(wr.head_sha || '');
+              if (!/^[0-9a-f]{40}$/.test(headSha)) return null;
+              const { owner, repo } = context.repo;
+              let candidates = [];
+              for (const item of wr.pull_requests || []) {
+                const { data } = await github.rest.pulls.get({ owner, repo, pull_number: item.number });
+                candidates.push(data);
+              }
+              const headOwner = wr.head_repository?.owner?.login;
+              if (candidates.length === 0 && headOwner && wr.head_branch) {
+                // Fork heads are not listed on the run; find them by head ref.
+                candidates = await github.paginate(github.rest.pulls.list, {
+                  owner, repo, state: 'open', head: `${headOwner}:${wr.head_branch}`, per_page: 100,
+                });
+              }
+              const matches = candidates.filter((pr) => pr && pr.state === 'open' && pr.head?.sha === headSha);
+              if (matches.length !== 1) {
+                core.info(`Relay run resolved to ${matches.length} open PRs at its head; nothing to scan.`);
+                return null;
+              }
+              return matches[0];
+            }
+            const relayPr = context.payload.workflow_run ? await relayPullRequest() : null;
             // Read body via context API; no shell interpolation of user input.
             const body =
               context.payload.comment?.body
               ?? context.payload.issue?.body
               ?? context.payload.pull_request?.body
+              ?? relayPr?.body
               ?? '';
+            const issueNumber =
+              context.payload.issue?.number
+              ?? context.payload.pull_request?.number
+              ?? relayPr?.number;
             fs.mkdirSync('/tmp/client-name-scan', { recursive: true, mode: 0o700 });
             fs.writeFileSync('/tmp/client-name-scan/body.txt', body, { encoding: 'utf8', mode: 0o600 });
             core.setOutput('empty', body.length === 0 ? 'true' : 'false');
+            core.setOutput('number', issueNumber ? String(issueNumber) : '');
+            core.setOutput('marker', `<!-- issue-leak-scan:names:${require('node:crypto').createHash('sha256').update(body).digest('hex').slice(0, 16)} -->`);
 
       - name: Scan body with secret-backed patterns
         id: scan
@@ -244,16 +327,24 @@ jobs:
       - name: Comment and label on a match
         if: steps.scan.outputs.code == '1'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          ISSUE_NUMBER: ${{ steps.body.outputs.number }}
+          NOTICE_MARKER: ${{ steps.body.outputs.marker }}
         with:
           script: |
-            const issueNumber =
-              context.payload.issue?.number
-              ?? context.payload.pull_request?.number;
+            const issueNumber = Number(process.env.ISSUE_NUMBER || '0');
             if (!issueNumber) {
               core.setFailed('Client-leak scan matched, but no issue number was available.');
               return;
             }
+            // A relay fires on every PR event, so post one notice per distinct body.
+            const marker = process.env.NOTICE_MARKER;
+            const prior = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner, repo: context.repo.repo, issue_number: issueNumber, per_page: 100,
+            });
+            const alreadyNoted = prior.some((c) => typeof c.body === 'string' && c.body.includes(marker));
             const commentBody = [
+              marker,
               '> [!CAUTION]',
               '> **Possible client or prospect name detected.**',
               '',
@@ -264,12 +355,14 @@ jobs:
               'The pattern list lives in the `CLIENT_LEAK_PATTERNS` Actions secret, not in any repository.',
               'Once cleaned, remove the `contains-sensitive-content` label.',
             ].join('\n');
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: issueNumber,
-              body: commentBody,
-            });
+            if (!alreadyNoted) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issueNumber,
+                body: commentBody,
+              });
+            }
             try {
               await github.rest.issues.addLabels({
                 owner: context.repo.owner,
