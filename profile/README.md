@@ -12,8 +12,6 @@ Three things, in three places.
 
 [**RevealUI**](https://github.com/RevealUIStudio/revealui) is an open-source TypeScript runtime that ships five business primitives: **Users** (auth, RBAC/ABAC, agent identity), **Content** (admin engine, collections, rich text), **Products** (catalog, pricing, license keys), **Payments** (payments-processor billing with webhook reconciliation), and **Intelligence** (agent orchestration, open-model inference, RAG, MCP servers, tamper-evident audit chain). 32 composable packages. Self-host on any infra. Docs at [docs.revealui.com](https://docs.revealui.com).
 
-Product line: **Free** · **Pro** $49 · **Max** $299 · **Enterprise** inquire.
-
 Try it:
 
 - `npx create-revealui@latest`
@@ -23,15 +21,6 @@ Try it:
 ## Studio · [revealuistudio.com](https://revealuistudio.com)
 
 Book a 30-minute intro on Google Calendar. No account. No payment to book. Paid work is invoiced after we agree.
-
-- **Consultation:** $300/hr (default 1 hour)
-- **Pilot:** $3,997 (includes 1 Adapter; 100% credit toward Launch within 45 days)
-- **Launch:** $14,500 (up to 3 Adapters)
-- **Care:** $1,997/mo (optional)
-- **Adapter:** $2,497 (one tool category per unit; added to Pilot, Launch, or Care, never sold alone)
-- **Domain add-on:** $297 (after a Consultation alone; included with Pilot and Launch)
-
-Architecture work is inside Launch. Pilot is one site on your domain.
 
 [Book a 30-minute intro](https://calendar.google.com/calendar/u/0/appointments/schedules/AcZssZ21UZVcuYp7yO32rZmhyUvZFDJcvles81E9edGNFwSUP8SHEVzGvq0gKgNFo7q04YS5i-12ZE5P)
 

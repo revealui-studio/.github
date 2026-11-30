@@ -1,5 +1,8 @@
 name: profile copy
 
+# Job name is the status check a ruleset can require: profile-copy.
+# pull_request has no branch filter, so this includes pull requests into main.
+
 on:
   pull_request:
   push:
@@ -10,6 +13,7 @@ permissions:
 
 jobs:
   profile-copy:
+    name: profile-copy
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
