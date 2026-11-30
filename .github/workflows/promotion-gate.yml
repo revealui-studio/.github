@@ -1,0 +1,27 @@
+name: promotion-gate
+
+# Thin caller. Logic lives in the org-shared composite action:
+#   RevealUIStudio/.github/.github/actions/promotion-gate
+# Composite, not workflow_call, so the required check context stays exactly
+# promotion-gate. Pin is an immutable commit SHA.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  promotion-gate:
+    name: promotion-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: RevealUIStudio/.github/.github/actions/promotion-gate@f7e2c499da88199b9d3111c232bcf9eb2b4485eb
+        with:
+          head_ref: ${{ github.head_ref }}
+          head_repo: ${{ github.event.pull_request.head.repo.full_name }}
+          base_repo: ${{ github.repository }}
+          head_sha: ${{ github.event.pull_request.head.sha }}
+          base_ref: ${{ github.event.pull_request.base.ref }}
