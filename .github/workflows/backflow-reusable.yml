@@ -52,7 +52,20 @@ name: backflow-reusable
 # that check. The skip applies only when the head repository equals the base
 # repository and the PR author is the Backflow App bot given in
 # `backflow_bot_login` (bot login or app slug). Otherwise the normal check runs.
-# Land job runs only on push.
+# Land job runs on push, and on schedule or workflow_dispatch when the caller
+# adds those triggers, so a stalled fallback PR is retried and reported.
+#
+# ## Stall guard (2026-11-29)
+#
+# A fallback PR opened on 2026-11-22 sat green and unmerged for a week because
+# the repository had allow_auto_merge=false. Enabling auto-merge failed as a
+# warning, the run reported success, and test fell behind main, so the
+# required backflow-current check blocked every other PR. Now:
+#   - a fallback PR that cannot get auto-merge (merge method) fails the run
+#   - every land run checks for an open fallback PR older than stall_hours,
+#     fails the run, and keeps one stall comment on that PR up to date
+# Callers should add a schedule trigger so the guard also runs when nothing
+# is pushed.
 
 on:
   workflow_call:
@@ -66,6 +79,13 @@ on:
         required: false
         type: string
         default: ""
+      stall_hours:
+        description: >-
+          Hours an open fallback backflow PR may stay unmerged before the land
+          job fails and posts a stall comment on it. Whole number, 1 to 720.
+        required: false
+        type: number
+        default: 12
     secrets:
       BACKFLOW_APP_ID:
         description: Numeric App ID for the configured backflow GitHub App.
@@ -79,7 +99,10 @@ permissions:
 
 jobs:
   backflow:
-    if: github.event_name == 'push'
+    if: >-
+      github.event_name == 'push' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
@@ -331,14 +354,114 @@ jobs:
           # chore/backflow-main-into-test. Hand-rolled backflows still need the
           # label. Ancestry mode still fails a squash after the fact.
 
-          # Enable auto-merge with MERGE only (never squash/rebase).
-          # Requires repo allow_auto_merge=true. Failure is a warning; body still documents --merge.
-          if gh pr merge "$prnum" --repo "$REPO" --merge --auto 2>/tmp/auto-merge.err; then
-            echo "Enabled auto-merge (merge method) on backflow PR #$prnum"
-          else
-            echo "::warning title=Auto-merge not enabled::$(cat /tmp/auto-merge.err). Ensure allow_auto_merge is true, then: gh pr merge $prnum --repo $REPO --merge --auto"
-            echo "Manual: gh pr merge $prnum --repo $REPO --merge"
+          # Enable auto-merge with MERGE only (never squash or rebase).
+          # A PR that cannot land by itself is how test silently fell behind
+          # main for a week, so failing to enable auto-merge fails this run.
+          allow_auto=$(gh api "repos/$REPO" --jq '.allow_auto_merge' 2>/dev/null || echo unknown)
+          if [ "$allow_auto" = "false" ]; then
+            echo "::error title=Backflow auto-merge disabled::Repository setting allow_auto_merge is false, so backflow PR #$prnum cannot merge by itself. Owner step: enable Settings > General > Allow auto-merge. Until then merge #$prnum with a merge commit (never squash)."
+            exit 1
           fi
+          if ! gh pr merge "$prnum" --repo "$REPO" --merge --auto 2>/tmp/auto-merge.err; then
+            echo "::error title=Backflow auto-merge not enabled::Could not enable auto-merge (merge method) on backflow PR #$prnum: $(cat /tmp/auto-merge.err). Merge it with a merge commit (never squash)."
+            exit 1
+          fi
+          state=$(gh pr view "$prnum" --repo "$REPO" --json state,autoMergeRequest \
+            --jq 'if .state == "MERGED" then "merged" elif .autoMergeRequest == null then "none" else (.autoMergeRequest.mergeMethod | ascii_downcase) end')
+          case "$state" in
+            merged) echo "Backflow PR #$prnum already merged" ;;
+            merge) echo "Enabled auto-merge (merge method) on backflow PR #$prnum" ;;
+            *)
+              echo "::error title=Backflow auto-merge not confirmed::Backflow PR #$prnum reports auto-merge '$state', expected merge method. Merge it with a merge commit (never squash)."
+              exit 1
+              ;;
+          esac
+
+      # Runs even when an earlier step failed, so a stuck fallback PR is
+      # always reported. A stalled PR fails the run and gets one stall
+      # comment that is updated in place on later runs.
+      - name: Stall guard (open backflow PR older than stall_hours)
+        if: always() && steps.app-token.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          STALL_HOURS: ${{ inputs.stall_hours }}
+        run: |
+          set -euo pipefail
+
+          # BEGIN backflow stall predicate
+          # backflow_stall_hours_valid HOURS: whole number from 1 to 720.
+          backflow_stall_hours_valid() {
+            printf '%s' "$1" | grep -Eq '^[0-9]{1,3}$' || return 1
+            [ "$1" -ge 1 ] && [ "$1" -le 720 ]
+          }
+          # backflow_pr_stalled CREATED_EPOCH NOW_EPOCH HOURS: success when
+          # the PR has been open longer than HOURS. Bad input counts as
+          # stalled so a broken clock or API field fails closed.
+          backflow_pr_stalled() {
+            local created="$1" now="$2" hours="$3"
+            printf '%s' "$created" | grep -Eq '^[0-9]+$' || return 0
+            printf '%s' "$now" | grep -Eq '^[0-9]+$' || return 0
+            backflow_stall_hours_valid "$hours" || return 0
+            [ "$now" -ge "$created" ] || return 0
+            [ $((now - created)) -gt $((hours * 3600)) ]
+          }
+          # END backflow stall predicate
+
+          if ! backflow_stall_hours_valid "${STALL_HOURS:-}"; then
+            echo "::error title=Backflow stall_hours invalid::stall_hours must be a whole number from 1 to 720 (got '${STALL_HOURS:-}')."
+            exit 1
+          fi
+
+          prs=$(gh pr list --repo "$REPO" --base test --head chore/backflow-main-into-test \
+            --state open --json number,createdAt,url \
+            --jq '.[] | [.number, .createdAt, .url] | @tsv')
+          if [ -z "$prs" ]; then
+            echo "No open backflow PR. Nothing can stall."
+            exit 0
+          fi
+
+          now=$(date -u +%s)
+          stalled=0
+          marker='<!-- backflow-stall-guard -->'
+          while IFS=$'\t' read -r number created_at url; do
+            created=$(date -u -d "$created_at" +%s 2>/dev/null || echo invalid)
+            if ! backflow_pr_stalled "$created" "$now" "$STALL_HOURS"; then
+              echo "Backflow PR #$number opened $created_at is within ${STALL_HOURS}h."
+              continue
+            fi
+            stalled=1
+            if printf '%s' "$created" | grep -Eq '^[0-9]+$'; then
+              age=$(( (now - created) / 3600 ))
+            else
+              age=unknown
+            fi
+            echo "::error title=Backflow PR stalled::Backflow PR #$number ($url) has been open ${age}h, over the ${STALL_HOURS}h limit. test stays behind main and backflow-current blocks other PRs until it merges with a merge commit (never squash)."
+            {
+              echo "$marker"
+              echo "Stall guard: this backflow PR has been open ${age}h, over the ${STALL_HOURS}h limit."
+              echo ""
+              echo "While it is open, \`test\` does not contain \`main\` and the required \`backflow / backflow-current\` check fails every other PR into \`test\`."
+              echo ""
+              echo "Fix: merge this PR with a **merge commit** (never squash). If auto-merge is off, enable Settings > General > Allow auto-merge so future backflow PRs land by themselves."
+              echo ""
+              echo "Last checked: $(date -u +%Y-%m-%dT%H:%M:%SZ) by run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            } > /tmp/stall-comment.md
+            existing=$(gh api "repos/$REPO/issues/$number/comments" --paginate \
+              --jq ".[] | select(.performed_via_github_app != null) | select(.body | startswith(\"$marker\")) | .id" 2>/dev/null | head -n 1 || true)
+            if [ -n "$existing" ]; then
+              gh api -X PATCH "repos/$REPO/issues/comments/$existing" -F body=@/tmp/stall-comment.md >/dev/null \
+                || echo "::warning::Could not update the stall comment on backflow PR #$number"
+            else
+              gh api -X POST "repos/$REPO/issues/$number/comments" -F body=@/tmp/stall-comment.md >/dev/null \
+                || echo "::warning::Could not post a stall comment on backflow PR #$number"
+            fi
+          done <<< "$prs"
+
+          if [ "$stalled" -ne 0 ]; then
+            exit 1
+          fi
+          echo "No stalled backflow PR."
 
   # Required-check name when the caller job id is `backflow`:
   #   backflow / backflow-current
