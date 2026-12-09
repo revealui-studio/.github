@@ -1,0 +1,115 @@
+name: drift-check
+description: >
+  Content-match drift check between main and test. Passes when the tree of
+  main's tip equals the tree of some commit on test, and every commit that is
+  on main and not on test is a clean promotion merge from test. Replaces the
+  backflow rule "test must contain main". Reads commits only (treeless fetch),
+  needs contents: read and no App token.
+
+inputs:
+  token:
+    description: Token with contents read, used only to fetch commit history.
+    default: ${{ github.token }}
+  repository:
+    description: Repository to check (owner/repo).
+    default: ${{ github.repository }}
+  server_url:
+    description: GitHub server URL.
+    default: ${{ github.server_url }}
+  main_branch:
+    description: Production branch.
+    default: main
+  test_branch:
+    description: Integration branch that promotes to main.
+    default: test
+  subject_mode:
+    description: warn or fail when a promotion merge subject is not the usual GitHub one.
+    default: warn
+  event_name:
+    description: Triggering event. On pull_request the check evaluates the PR merge ref.
+    default: ${{ github.event_name }}
+  github_ref:
+    description: github.ref. On pull_request events it must be refs/pull/N/merge; the PR number N is read from it (no payload field is used).
+    default: ${{ github.ref }}
+  pr_merge_sha:
+    description: github.sha. On pull_request events this is the PR's last merge commit (the merge of the PR into its base), fetched by exact sha.
+    default: ${{ github.sha }}
+
+outputs:
+  result:
+    description: pass-contained, pass-promoted, skip-no-main, skip-no-test, skip-empty, or a fail-* or error-* code.
+    value: ${{ steps.compare.outputs.result || steps.fetch.outputs.skip_result }}
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch main and test commit history
+      id: fetch
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        REMOTE_URL: ${{ inputs.server_url }}/${{ inputs.repository }}.git
+        TOKEN: ${{ inputs.token }}
+        MAIN_BRANCH: ${{ inputs.main_branch }}
+        TEST_BRANCH: ${{ inputs.test_branch }}
+        WORKDIR: ${{ runner.temp }}/drift-check-repo
+        EVENT_NAME: ${{ inputs.event_name }}
+        GITHUB_REF_IN: ${{ inputs.github_ref }}
+        PR_MERGE_SHA_IN: ${{ inputs.pr_merge_sha }}
+      run: |
+        set -euo pipefail
+        # Only pull_request events evaluate the PR merge commit (github.sha on a
+        # pull_request run). Other events (push, schedule, workflow_dispatch)
+        # compare origin/main with origin/test.
+        if [ "$EVENT_NAME" = "pull_request" ]; then
+          # bash anchors also match before a trailing newline, so reject any newline first
+          case "$GITHUB_REF_IN" in
+            *$'\n'*) echo "::error title=drift-check::github.ref contains a newline; failing closed"; exit 2 ;;
+          esac
+          if [[ "$GITHUB_REF_IN" =~ ^refs/pull/([1-9][0-9]*)/merge$ ]]; then
+            export PR_NUMBER="${BASH_REMATCH[1]}"
+          else
+            echo "::error title=drift-check::pull_request event whose github.ref is not refs/pull/N/merge; failing closed"
+            exit 2
+          fi
+          export EXPECTED_PR_MERGE_SHA=$PR_MERGE_SHA_IN
+        fi
+        bash "$ACTION_PATH/drift-fetch.sh"
+
+    - name: Report skip
+      if: steps.fetch.outputs.skip_result != ''
+      shell: bash
+      env:
+        SKIP_RESULT: ${{ steps.fetch.outputs.skip_result }}
+      run: |
+        echo "::notice title=drift-check skipped::${SKIP_RESULT}: a branch is absent on the remote, so there is nothing to compare"
+
+    - name: Compare main with test
+      id: compare
+      if: steps.fetch.outputs.present_main == 'true' && steps.fetch.outputs.present_test == 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        WORKDIR: ${{ steps.fetch.outputs.workdir }}
+        MAIN_REF: origin/${{ inputs.main_branch }}
+        TEST_BRANCH: ${{ inputs.test_branch }}
+        TEST_BRANCH_NAME: ${{ inputs.test_branch }}
+        OWNER: ${{ github.repository_owner }}
+        SUBJECT_MODE: ${{ inputs.subject_mode }}
+        EVENT_NAME: ${{ inputs.event_name }}
+        PR_MERGE_FETCHED: ${{ steps.fetch.outputs.pr_merge_fetched }}
+      run: |
+        set -euo pipefail
+        cd "$WORKDIR"
+        if [ "$EVENT_NAME" = "pull_request" ]; then
+          if [ "$PR_MERGE_FETCHED" != "true" ]; then
+            echo "::error title=drift-check::pull_request event but the PR merge ref was not fetched; refusing to compare against the PR head or origin/test"
+            exit 2
+          fi
+          export TEST_REF=refs/remotes/origin/drift-pr-merge
+          echo "pull_request event: comparing main with the PR merge ref"
+        else
+          export TEST_REF="origin/${TEST_BRANCH}"
+          echo "${EVENT_NAME} event: comparing main with origin/${TEST_BRANCH}"
+        fi
+        bash "$ACTION_PATH/drift-check.sh"

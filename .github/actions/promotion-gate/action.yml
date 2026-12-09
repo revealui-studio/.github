@@ -1,7 +1,8 @@
 name: promotion-gate
 description: >
   Enforce test→main promotion: PR head must be this repo's test branch, and
-  test must contain all of main (merge-commit ancestry, not squash).
+  main must hold no content that test has not held (content match plus clean
+  promotion merges; see the drift-check action). No ancestry rule.
   Shared across the fleet so promotion policy cannot drift (GAP-370 structural
   follow-up / fleet-redundancy Phase 5 GHA presets).
 
@@ -35,8 +36,8 @@ runs:
       run: |
         set -euo pipefail
         # A fork can name a branch 'test' and open a PR to main; head_ref alone
-        # ('test') would pass, and the ancestry check below only proves the fork
-        # branch contains main — not that the changes were promoted through THIS
+        # ('test') would pass, and the content check below would only see that
+        # fork branch, not that the changes were promoted through THIS
         # repo's test branch. Require the PR to originate from this repository.
         if [ "$HEAD_REPO" != "$BASE_REPO" ]; then
           echo "::error title=Cross-repo promotion::Promotion PRs to main must come from '$BASE_REPO' (this repo's 'test' branch), not a fork. Got head repo: '$HEAD_REPO'."
@@ -56,34 +57,25 @@ runs:
         ref: ${{ inputs.head_sha }}
         fetch-depth: 0
 
-    - name: Verify test contains all of main
+    # Replaces the old "test contains all of main" ancestry rule. With backflow
+    # retired, main holds promotion merge commits that test never receives, so
+    # ancestry would fail after the first promotion. The same content-match
+    # algorithm that the drift-check caller runs is used here, against the PR
+    # head, from the sibling action directory of this same pinned commit.
+    - name: Verify main matches a commit on test and holds only promotion merges
       shell: bash
       env:
+        ACTION_PATH: ${{ github.action_path }}
         BASE_REF: ${{ inputs.base_ref }}
+        BASE_REPO: ${{ inputs.base_repo }}
       run: |
         set -euo pipefail
-        # checkout above runs with fetch-depth: 0, which already fetched all
-        # refs (including origin/$BASE_REF) WITH credentials. Re-fetching here
-        # anonymously breaks on PRIVATE repos (persist-credentials: false →
-        # "could not read Username"), so only fetch when the ref is missing.
-        git rev-parse --verify "origin/$BASE_REF" >/dev/null 2>&1 || git fetch origin "$BASE_REF" --depth=200
-        base_sha=$(git rev-parse "origin/$BASE_REF")
-
-        if git merge-base --is-ancestor "$base_sha" HEAD; then
-          echo "test contains all of $BASE_REF ✓"
-          exit 0
-        fi
-
-        behind=$(git rev-list --count "HEAD..origin/$BASE_REF")
-        echo "::error title=test is behind main::test is $behind commit(s) behind '$BASE_REF'. Backflow main into test using a merge commit (NOT squash):"
-        echo ""
-        echo "  git checkout test"
-        echo "  git fetch origin"
-        echo "  git merge --no-ff origin/$BASE_REF"
-        echo "  git push origin test"
-        echo ""
-        echo "Squash-merging main into test produces the same red X — main's parentage isn't preserved."
-        echo ""
-        echo "Missing commits:"
-        git log --oneline -20 "HEAD..origin/$BASE_REF"
-        exit 1
+        # checkout above ran with fetch-depth: 0 (all refs, with credentials),
+        # so origin/$BASE_REF exists. Only fetch when it is missing.
+        git rev-parse --verify "origin/$BASE_REF" >/dev/null 2>&1 || git fetch origin "$BASE_REF"
+        MAIN_REF="origin/$BASE_REF" \
+        TEST_REF=HEAD \
+        OWNER="${BASE_REPO%%/*}" \
+        TEST_BRANCH_NAME=test \
+        SUBJECT_MODE=warn \
+        bash "$ACTION_PATH/../drift-check/drift-check.sh"
