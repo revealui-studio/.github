@@ -16,9 +16,9 @@ name: backflow-reusable
 # Soft dual (label + instructions) cannot stop the UI default of Squash.
 #
 # FALLBACK: if direct land is blocked (permissions / rare ruleset edge), open
-# the chore/backflow-main-into-test PR and enable auto-merge with mergeMethod
-# MERGE only (never squash). Humans must not squash; auto-merge removes the
-# click. If auto-merge cannot be enabled, the PR body still requires --merge.
+# the chore/backflow-main-into-test PR into test, print its URL, and stop.
+# This workflow never merges that PR and never enables auto-merge. Joshua
+# merges it by hand in the web UI with a merge commit (never squash).
 #
 # Auth: GitHub App installation token (actions/create-github-app-token) instead of
 # GITHUB_TOKEN — org blocks GITHUB_TOKEN from creating PRs; App has Contents +
@@ -61,7 +61,7 @@ name: backflow-reusable
 # the repository had allow_auto_merge=false. Enabling auto-merge failed as a
 # warning, the run reported success, and test fell behind main, so the
 # required backflow-current check blocked every other PR. Now:
-#   - a fallback PR that cannot get auto-merge (merge method) fails the run
+#   - the fallback opens the PR into test and stops (no merge, no auto-merge)
 #   - every land run checks for an open fallback PR older than stall_hours,
 #     fails the run, and keeps one stall comment on that PR up to date
 # Callers should add a schedule trigger so the guard also runs when nothing
@@ -218,12 +218,12 @@ jobs:
             exit 1
           fi
 
-          # FALLBACK: permissions/ruleset blocked direct land → PR + auto-merge MERGE.
-          echo "::warning title=Direct land blocked::merges API base=test failed ($err). Falling back to PR + auto-merge (merge method only)."
+          # FALLBACK: permissions/ruleset blocked direct land -> open the PR into test and stop.
+          echo "::warning title=Direct land blocked::merges API base=test failed ($err). Falling back to opening a PR into test. The workflow does not merge it."
           echo "landed=false" >> "$GITHUB_OUTPUT"
           echo "fallback_pr=true" >> "$GITHUB_OUTPUT"
 
-      - name: Fallback — chore branch + PR + auto-merge (merge only)
+      - name: "Fallback: chore branch + PR into test (open and stop)"
         if: steps.check.outputs.needed == 'true' && steps.land.outputs.fallback_pr == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -250,7 +250,7 @@ jobs:
             echo "Fallback backflow: direct merges API land was blocked; this PR"
             echo "carries a two-parent merge of main into test tip."
             echo ""
-            echo "Auto-merge is enabled with mergeMethod=MERGE only."
+            echo "This PR is merged by hand in the web UI with a merge commit."
             echo "Do NOT squash-merge — squash strips main parentage."
             echo ""
             echo "Missing commits:"
@@ -279,15 +279,11 @@ jobs:
             echo ""
             echo "Fallback backflow PR: direct land onto \`test\` was blocked; this PR must merge with a **merge commit** only."
             echo ""
-            echo "## Auto-merge"
+            echo "## Merge"
             echo ""
-            echo "This workflow enables **auto-merge with merge method MERGE** when checks allow. Do not squash."
+            echo "This workflow opened this PR and stopped. It does not merge it and does not enable auto-merge."
             echo ""
-            echo "Manual override:"
-            echo ""
-            echo '```'
-            echo "gh pr merge <PR#> --merge --repo $REPO"
-            echo '```'
+            echo "Wait for the required checks, then merge this PR by hand in the web UI with **Create a merge commit**."
             echo ""
             echo "Squash strips \`main\` parentage and re-breaks promotion-gate (failure class 2026-08-02 #2385/#2388)."
           } > /tmp/pr-body.md
@@ -342,7 +338,7 @@ jobs:
             prnum=$(gh pr list --repo "$REPO" --base test --head chore/backflow-main-into-test --state open --json number --jq '.[0].number // empty' || true)
           fi
           if [ -z "$prnum" ]; then
-            echo "::error title=Backflow PR number missing::Cannot label or auto-merge."
+            echo "::error title=Backflow PR number missing::Cannot print the fallback PR URL."
             exit 1
           fi
 
@@ -354,28 +350,11 @@ jobs:
           # chore/backflow-main-into-test. Hand-rolled backflows still need the
           # label. Ancestry mode still fails a squash after the fact.
 
-          # Enable auto-merge with MERGE only (never squash or rebase).
-          # A PR that cannot land by itself is how test silently fell behind
-          # main for a week, so failing to enable auto-merge fails this run.
-          allow_auto=$(gh api "repos/$REPO" --jq '.allow_auto_merge' 2>/dev/null || echo unknown)
-          if [ "$allow_auto" = "false" ]; then
-            echo "::error title=Backflow auto-merge disabled::Repository setting allow_auto_merge is false, so backflow PR #$prnum cannot merge by itself. Owner step: enable Settings > General > Allow auto-merge. Until then merge #$prnum with a merge commit (never squash)."
-            exit 1
-          fi
-          if ! gh pr merge "$prnum" --repo "$REPO" --merge --auto 2>/tmp/auto-merge.err; then
-            echo "::error title=Backflow auto-merge not enabled::Could not enable auto-merge (merge method) on backflow PR #$prnum: $(cat /tmp/auto-merge.err). Merge it with a merge commit (never squash)."
-            exit 1
-          fi
-          state=$(gh pr view "$prnum" --repo "$REPO" --json state,autoMergeRequest \
-            --jq 'if .state == "MERGED" then "merged" elif .autoMergeRequest == null then "none" else (.autoMergeRequest.mergeMethod | ascii_downcase) end')
-          case "$state" in
-            merged) echo "Backflow PR #$prnum already merged" ;;
-            merge) echo "Enabled auto-merge (merge method) on backflow PR #$prnum" ;;
-            *)
-              echo "::error title=Backflow auto-merge not confirmed::Backflow PR #$prnum reports auto-merge '$state', expected merge method. Merge it with a merge commit (never squash)."
-              exit 1
-              ;;
-          esac
+          # Open and stop. Never merge the PR and never enable auto-merge:
+          # Joshua merges it by hand in the web UI with a merge commit.
+          prurl=$(gh pr view "$prnum" --repo "$REPO" --json url --jq '.url')
+          echo "Backflow fallback PR #$prnum: $prurl"
+          echo "Opened the fallback PR and stopped. Merge it by hand in the web UI with a merge commit (never squash)."
 
       # Runs even when an earlier step failed, so a stuck fallback PR is
       # always reported. A stalled PR fails the run and gets one stall
@@ -443,7 +422,7 @@ jobs:
               echo ""
               echo "While it is open, \`test\` does not contain \`main\` and the required \`backflow / backflow-current\` check fails every other PR into \`test\`."
               echo ""
-              echo "Fix: merge this PR with a **merge commit** (never squash). If auto-merge is off, enable Settings > General > Allow auto-merge so future backflow PRs land by themselves."
+              echo "Fix: merge this fallback PR by hand in the web UI with a **merge commit** (never squash)."
               echo ""
               echo "Last checked: $(date -u +%Y-%m-%dT%H:%M:%SZ) by run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
             } > /tmp/stall-comment.md
