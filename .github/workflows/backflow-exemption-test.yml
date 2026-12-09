@@ -23,3 +23,5 @@ jobs:
           persist-credentials: false
       - name: Exemption predicate
         run: bash scripts/backflow-current-exemption.test.sh
+      - name: Stall guard predicate and auto-merge contract
+        run: bash scripts/backflow-stall-guard.test.sh
