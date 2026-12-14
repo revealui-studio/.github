@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Exercises the backflow stall guard and the auto-merge contract embedded in
-# the reusable workflow. The predicate stays inline there for the same reason
+# Exercises the backflow stall guard and the fallback contract embedded in
+# the reusable workflow: the fallback opens the PR into test and stops, and
+# never merges it or enables auto-merge. The predicate stays inline there for the same reason
 # as the exemption predicate: the caller checkout is not the pinned policy.
 set -euo pipefail
 
@@ -33,11 +34,11 @@ path = sys.argv[1]
 text = open(path, encoding="utf-8").read()
 
 # New text must not add em or en dashes. Scan only the stall guard, the
-# auto-merge block and the stall_hours input.
+# fallback tail and the stall_hours input.
 chunks = []
 for start_key, end_key in (
     ("      stall_hours:", "    secrets:"),
-    ("          # Enable auto-merge with MERGE only", "  # Required-check name"),
+    ("          # Open and stop.", "  # Required-check name"),
     ("# ## Stall guard", "on:"),
 ):
     start = text.find(start_key)
@@ -80,23 +81,34 @@ if "inputs.stall_hours" not in str(guard.get("env", {}).get("STALL_HOURS", "")):
 if not re.search(r'if \[ "\$stalled" -ne 0 \]; then\s+exit 1', guard["run"]):
     raise SystemExit("Stall guard must fail the run on a stalled PR")
 
-fallback = [s for s in steps if "auto-merge" in s.get("name", "")]
+fallback = [s for s in steps if s.get("name", "").startswith("Fallback")]
 if len(fallback) != 1:
     raise SystemExit("fallback step not found")
 run = fallback[0]["run"]
-am = run[run.find("# Enable auto-merge with MERGE only"):]
-if "--merge --auto" not in am:
-    raise SystemExit("fallback must enable auto-merge with the merge method")
-if "--squash" in am or "--rebase" in am:
-    raise SystemExit("fallback must never squash or rebase")
-if "::warning title=Auto-merge not enabled" in run:
-    raise SystemExit("auto-merge failure must not be a warning")
-for title in ("Backflow auto-merge disabled", "Backflow auto-merge not enabled",
-              "Backflow auto-merge not confirmed"):
-    idx = am.find(title)
-    if idx < 0 or "exit 1" not in am[idx:idx + 400]:
-        raise SystemExit(f"{title} must fail the run")
-print("stall guard workflow contract ok")
+# The fallback must never merge a PR or enable auto-merge (comments excluded).
+code = "\n".join(l for l in run.splitlines() if not l.lstrip().startswith("#"))
+for bad in ("gh pr merge", "--auto", "enablePullRequestAutoMerge",
+            "autoMergeRequest", "allow_auto_merge"):
+    if bad in code:
+        raise SystemExit(f"fallback must not merge or enable auto-merge (found {bad!r})")
+if "gh pr create" not in code:
+    raise SystemExit("fallback must still open the backflow PR")
+tail = run[run.find("# Open and stop."):]
+if "# Open and stop." not in run:
+    raise SystemExit("fallback tail marker '# Open and stop.' missing")
+if 'echo "Backflow fallback PR #$prnum: $prurl"' not in tail:
+    raise SystemExit("fallback must print the backflow PR URL and stop")
+# The stall comment must not tell anyone to turn on auto-merge. It tells
+# the reader to merge the fallback PR by hand in the web UI.
+guard_code = "\n".join(
+    l for l in guard["run"].splitlines() if not l.lstrip().startswith("#")
+)
+for bad in ("Allow auto-merge", "enable Settings", "land by themselves"):
+    if bad in guard_code:
+        raise SystemExit(f"stall comment must not suggest turning on auto-merge (found {bad!r})")
+if "merge this fallback PR by hand in the web UI" not in guard_code:
+    raise SystemExit("stall comment must say to merge the fallback PR by hand in the web UI")
+print("stall guard and fallback open-and-stop contract ok")
 PY
 
 fail=0
