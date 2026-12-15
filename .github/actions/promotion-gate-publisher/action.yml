@@ -1,0 +1,29 @@
+name: promotion-gate-publisher
+description: >
+  API-only promotion gate (audit R4). Run it from a trusted workflow: a
+  workflow_run of the caller's unprivileged PR Event Relay, plus push to
+  main. It never checks out or runs pull request code. It posts the check
+  run "promotion-gate" on the head SHA of each open pull request into main:
+  success only when the head is this repository's test branch at its
+  current tip and test contains all of main.
+
+inputs:
+  github-token:
+    description: Token with checks write and pull-requests read (GITHUB_TOKEN)
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Evaluate and publish promotion-gate
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const path = require('node:path');
+          const { run } = require(path.join(
+            process.env.GITHUB_ACTION_PATH,
+            'promotion-gate-publisher.cjs',
+          ));
+          await run({ github, context, core });

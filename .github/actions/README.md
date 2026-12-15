@@ -54,6 +54,57 @@ Value: one `tag|literal|reason` line per pattern. Jobs read
 or a Dependabot secret is invisible here: these jobs do not set
 `environment:`, and they are not Dependabot.
 
+## promotion-gate-publisher (composite, API only)
+
+Replaces the `promotion-gate` composite for callers (audit R4). The old
+action ran inside an `on: pull_request` caller, so a pull request's own copy
+of the caller decided its gate. This one runs only from a trusted workflow:
+`workflow_run` of the caller's unprivileged `PR Event Relay` (default
+branch copy) and `push` to main. It never checks out or runs pull request
+code. From the API it checks, for every open PR into main at the head SHA:
+base main in this repo, head branch `test` in this repo (no fork), head SHA
+equal to the current tip of `test`, and `compare main...head` behind_by 0.
+It posts the check run `promotion-gate` (GitHub Actions app) on that SHA.
+A relay for a PR into test posts nothing. Any API error after a PR is known
+posts failure.
+
+The caller job name must not be `promotion-gate` (a workflow_run job's own
+check run lands on the default branch tip). Use `promotion-gate-publisher`.
+The relay should include `edited` so a base retarget re-runs the gate.
+
+### Caller
+
+```yaml
+name: promotion-gate
+on:
+  workflow_run:
+    workflows: [PR Event Relay]
+    types: [completed]
+  push:
+    branches: [main]
+concurrency:
+  group: promotion-gate-${{ github.event.workflow_run.head_sha || github.sha }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+  pull-requests: read
+  checks: write
+jobs:
+  publish:
+    name: promotion-gate-publisher
+    if: github.event_name == 'push' || github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: revealui-studio/.github/.github/actions/promotion-gate-publisher@<pin-sha>
+```
+
+Known limit: a required check is matched by name and app only. A workflow
+added by a same-repo pull request can still post a check with the same name
+from the same app, so this gate stops a PR from rewriting the gate, not a
+write actor who adds a spoofing workflow. The hand merge and the receipt gate
+stay the backstop.
+
 ## check-client-leaks (composite)
 
 Runs `scripts/check-client-leaks.sh` in the consumer repo. Keep job **name**
