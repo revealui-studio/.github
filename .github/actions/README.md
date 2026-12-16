@@ -37,6 +37,78 @@ jobs:
 
 Bump the pin via Dependabot `github-actions` or a deliberate fleet PR.
 
+## read-version-matrix (composite)
+
+Checks the RevealFleet master version matrix out at a pinned commit and outputs the
+Node and pnpm versions it sets (`node-version`, `pnpm-version`) and the matrix file
+path. `matrix_ref` must be a full commit SHA; a branch name is refused. Reads
+`fleet-versions.env`, which is generated from `.revealui/version-matrix.json`.
+
+```yaml
+      - id: matrix
+        uses: revealui-studio/.github/.github/actions/read-version-matrix@<pin-sha>
+        with:
+          matrix_ref: <revkit commit SHA that carries the matrix>
+      - uses: actions/setup-node@<pin-sha> # <tag>
+        with:
+          node-version: ${{ steps.matrix.outputs.node-version }}
+```
+
+The two reusable workflows below read the same file with the same few lines inline,
+because a reusable workflow cannot call a composite action of its own repository
+without a commit SHA that does not exist before the merge. A follow-up pin pull
+request can switch them to this action.
+
+## version-matrix-check (reusable workflow, advisory)
+
+Runs revkit's parser based checker on the calling repo: pins below the matrix, pins
+lowered by a pull request, and any npm, npx or corepack use. pnpm only. Findings go to
+the job summary. With `advisory: true` (default) the job stays green; wave 6 of the
+rollout passes `advisory: false` and makes the check required.
+
+```yaml
+jobs:
+  version-matrix:
+    uses: revealui-studio/.github/.github/workflows/version-matrix-check.yml@<pin-sha>
+    with:
+      matrix_ref: <revkit commit SHA that carries the matrix>
+    permissions:
+      contents: read
+```
+
+A required status check for a reusable call is named `<caller job> / version-matrix`.
+
+## claim-gates-reusable (reusable workflow)
+
+One shared claim gates job in place of nine copied `claim-gates.yml` files. Builds
+`@revealui/claim-gates` from RevealUIStudio/revealui at `revealui_ref` and runs the
+`product-readme` profile (hard-fail) on the calling repo. Node and pnpm come from the
+matrix at `matrix_ref`. Both refs are full commit SHAs and move together, because a
+revealui commit from before its pnpm 12 move cannot install under pnpm 12.
+
+```yaml
+name: Claim gates
+on:
+  pull_request:
+    branches: [main, test]
+  push:
+    branches: [test]
+permissions:
+  contents: read
+jobs:
+  claim-gates:
+    uses: revealui-studio/.github/.github/workflows/claim-gates-reusable.yml@<pin-sha>
+    with:
+      revealui_ref: <revealui commit SHA>
+      matrix_ref: <revkit commit SHA>
+    permissions:
+      contents: read
+```
+
+The required check context changes from the copied job's name to
+`<caller job> / product-readme claim honesty (hard-fail)`. Move any ruleset that
+requires the old name in the same change that switches a repo to the caller.
+
 ## CLIENT_LEAK_PATTERNS
 
 One organization Actions secret. Do not commit the pattern list, and do not

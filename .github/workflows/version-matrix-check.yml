@@ -1,0 +1,138 @@
+# Reusable version matrix check (advisory until wave 6).
+#
+# Checks the calling repo against the RevealFleet master version matrix
+# (.revealui/version-matrix.json in revealui-studio/revkit) with revkit's parser
+# based checker: pins below the matrix, pins lowered by the pull request, and
+# any npm, npx or corepack use. pnpm only.
+#
+# Caller (thin), pinned to this repo's commit SHA:
+#   jobs:
+#     version-matrix:
+#       uses: revealui-studio/.github/.github/workflows/version-matrix-check.yml@<sha>
+#       with:
+#         matrix_ref: <revkit commit SHA that carries the matrix>
+#       permissions:
+#         contents: read
+#
+# matrix_ref must be a full commit SHA: the checker code runs in the caller's CI,
+# so a floating branch is refused. Raise it by Dependabot or one small pull request.
+# Node and pnpm come from the matrix itself (fleet-versions.env at matrix_ref).
+#
+# Advisory: with advisory: true (default) findings are reported in the job summary and
+# the step shows as failed, but the job stays green. Wave 6 passes advisory: false and
+# makes the check required. A required check context for a reusable call is
+# "<caller job> / version-matrix", so set the ruleset after the caller exists.
+#
+# Pull requests also run the never-downgrade comparison against the base branch.
+
+name: version-matrix-check
+
+on:
+  workflow_call:
+    inputs:
+      matrix_ref:
+        description: Full commit SHA of the matrix repository that carries .revealui/version-matrix.json and the checker.
+        type: string
+        required: true
+      matrix_repo:
+        description: Repository that holds the matrix and the checker.
+        type: string
+        required: false
+        default: revealui-studio/revkit
+      advisory:
+        description: When true, findings do not fail the job.
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  version-matrix:
+    name: version-matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout the repository under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: product
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require full commit SHA pins
+        shell: bash
+        env:
+          MATRIX_REF: ${{ inputs.matrix_ref }}
+        run: |
+          set -euo pipefail
+          for name in MATRIX_REF; do
+            ref="${!name}"
+            if [ "${#ref}" -ne 40 ]; then echo "::error title=Unpinned input::$name must be a full 40 character commit SHA"; exit 1; fi
+            case "$ref" in
+              *[!0-9a-f]*) echo "::error title=Unpinned input::$name must be a full 40 character commit SHA (lowercase hex)"; exit 1 ;;
+            esac
+          done
+
+      - name: Checkout the matrix and checker
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.matrix_repo }}
+          ref: ${{ inputs.matrix_ref }}
+          path: matrix
+          persist-credentials: false
+
+      - name: Read Node and pnpm versions from the matrix
+        id: matrix
+        shell: bash
+        env:
+          ENV_FILE: matrix/fleet-versions.env
+        run: |
+          set -euo pipefail
+          node_version=""
+          pnpm_version=""
+          while IFS='=' read -r key value; do
+            case "$key" in
+              NODE_VERSION) node_version="$value" ;;
+              PNPM_VERSION) pnpm_version="$value" ;;
+            esac
+          done < "$ENV_FILE"
+          for v in "$node_version" "$pnpm_version"; do
+            case "$v" in
+              ''|*[!0-9.]*) echo "::error title=Matrix unreadable::NODE_VERSION and PNPM_VERSION must be dotted versions in fleet-versions.env"; exit 1 ;;
+            esac
+          done
+          echo "node-version=$node_version" >> "$GITHUB_OUTPUT"
+          echo "pnpm-version=$pnpm_version" >> "$GITHUB_OUTPUT"
+          echo "matrix: Node $node_version, pnpm $pnpm_version"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ steps.matrix.outputs.pnpm-version }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ steps.matrix.outputs.node-version }}
+          package-manager-cache: false
+
+      - name: Install the checker
+        working-directory: matrix
+        run: pnpm install --frozen-lockfile
+
+      - name: Check against the matrix
+        id: check
+        # Advisory until wave 6: the step reports the failure, the job stays green.
+        continue-on-error: ${{ inputs.advisory }}
+        working-directory: matrix
+        env:
+          REPO_NAME: ${{ github.event.repository.name }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          args=(--root "$GITHUB_WORKSPACE/product" --matrix "$GITHUB_WORKSPACE/matrix/.revealui/version-matrix.json" --repo-name "$REPO_NAME" --format table --summary-file "$GITHUB_STEP_SUMMARY")
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            args+=(--pr --base "origin/$BASE_REF")
+          fi
+          node scripts/version-matrix/check.ts "${args[@]}"
