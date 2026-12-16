@@ -1,0 +1,76 @@
+name: read-version-matrix
+description: >
+  Check out the RevealFleet master version matrix at a pinned commit and expose the
+  Node and pnpm versions it sets. For workflows that need the fleet toolchain
+  versions without copying them. pnpm only; reads fleet-versions.env, the file
+  generated from .revealui/version-matrix.json.
+
+inputs:
+  matrix_ref:
+    description: Full commit SHA of the matrix repository. Floating refs are refused.
+    required: true
+  matrix_repo:
+    description: Repository that holds the matrix.
+    required: false
+    default: revealui-studio/revkit
+  path:
+    description: Where to check the matrix repository out (relative to the workspace).
+    required: false
+    default: matrix
+
+outputs:
+  node-version:
+    description: Node version from the matrix, for example 26.15.0.
+    value: ${{ steps.read.outputs.node-version }}
+  pnpm-version:
+    description: pnpm version from the matrix, for example 12.29.0.
+    value: ${{ steps.read.outputs.pnpm-version }}
+  matrix-file:
+    description: Path of .revealui/version-matrix.json in the checkout.
+    value: ${{ steps.read.outputs.matrix-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Require a full commit SHA pin
+      shell: bash
+      env:
+        MATRIX_REF: ${{ inputs.matrix_ref }}
+      run: |
+        set -euo pipefail
+        if [ "${#MATRIX_REF}" -ne 40 ]; then echo "::error title=Unpinned input::matrix_ref must be a full 40 character commit SHA"; exit 1; fi
+        case "$MATRIX_REF" in
+          *[!0-9a-f]*) echo "::error title=Unpinned input::matrix_ref must be a full 40 character commit SHA (lowercase hex)"; exit 1 ;;
+        esac
+
+    - name: Checkout the matrix
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ${{ inputs.matrix_repo }}
+        ref: ${{ inputs.matrix_ref }}
+        path: ${{ inputs.path }}
+        persist-credentials: false
+
+    - name: Read the versions
+      id: read
+      shell: bash
+      env:
+        MATRIX_DIR: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+        node_version=""
+        pnpm_version=""
+        while IFS='=' read -r key value; do
+          case "$key" in
+            NODE_VERSION) node_version="$value" ;;
+            PNPM_VERSION) pnpm_version="$value" ;;
+          esac
+        done < "$GITHUB_WORKSPACE/$MATRIX_DIR/fleet-versions.env"
+        for v in "$node_version" "$pnpm_version"; do
+          case "$v" in
+            ''|*[!0-9.]*) echo "::error title=Matrix unreadable::NODE_VERSION and PNPM_VERSION must be dotted versions in fleet-versions.env"; exit 1 ;;
+          esac
+        done
+        echo "node-version=$node_version" >> "$GITHUB_OUTPUT"
+        echo "pnpm-version=$pnpm_version" >> "$GITHUB_OUTPUT"
+        echo "matrix-file=$GITHUB_WORKSPACE/$MATRIX_DIR/.revealui/version-matrix.json" >> "$GITHUB_OUTPUT"
