@@ -1,0 +1,150 @@
+# Reusable claim gates (product-readme claim honesty, hard-fail).
+#
+# One shared workflow instead of nine copied claim-gates.yml files. It builds
+# @revealui/claim-gates from RevealUIStudio/revealui at a pinned commit and runs the
+# product-readme profile against the calling repo's tree. Node and pnpm come from
+# the master version matrix (fleet-versions.env at matrix_ref), so a toolchain bump
+# is one matrix pull request plus one pin bump per caller, not ten edited files.
+#
+# Caller (thin), pinned to this repo's commit SHA:
+#   name: Claim gates
+#   on:
+#     pull_request:
+#       branches: [main, test]
+#     push:
+#       branches: [test]
+#   permissions:
+#     contents: read
+#   jobs:
+#     claim-gates:
+#       uses: revealui-studio/.github/.github/workflows/claim-gates-reusable.yml@<sha>
+#       with:
+#         revealui_ref: <revealui commit SHA that carries the claim-gates rules in force>
+#         matrix_ref: <revkit commit SHA that carries the matrix>
+#       permissions:
+#         contents: read
+#
+# Both refs must be full commit SHAs. The revealui commit must build with the
+# Node and pnpm in the matrix (a revealui commit from before its pnpm 12 move
+# cannot install under pnpm 12), so bump revealui_ref and matrix_ref together.
+#
+# The required check context of a reusable call is "<caller job> / <job name>";
+# move any ruleset that requires the old copied job's name when a repo switches.
+
+name: claim-gates-reusable
+
+on:
+  workflow_call:
+    inputs:
+      revealui_ref:
+        description: Full commit SHA of RevealUIStudio/revealui to build @revealui/claim-gates from.
+        type: string
+        required: true
+      matrix_ref:
+        description: Full commit SHA of the matrix repository (Node and pnpm versions come from it).
+        type: string
+        required: true
+      matrix_repo:
+        description: Repository that holds the matrix.
+        type: string
+        required: false
+        default: revealui-studio/revkit
+      profile:
+        description: Claim gates profile to run against the calling repo.
+        type: string
+        required: false
+        default: product-readme
+
+permissions:
+  contents: read
+
+jobs:
+  claim-gates:
+    name: product-readme claim honesty (hard-fail)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout product
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: product
+          persist-credentials: false
+
+      - name: Require full commit SHA pins
+        shell: bash
+        env:
+          REVEALUI_REF: ${{ inputs.revealui_ref }}
+          MATRIX_REF: ${{ inputs.matrix_ref }}
+        run: |
+          set -euo pipefail
+          for name in REVEALUI_REF MATRIX_REF; do
+            ref="${!name}"
+            if [ "${#ref}" -ne 40 ]; then echo "::error title=Unpinned input::$name must be a full 40 character commit SHA"; exit 1; fi
+            case "$ref" in
+              *[!0-9a-f]*) echo "::error title=Unpinned input::$name must be a full 40 character commit SHA (lowercase hex)"; exit 1 ;;
+            esac
+          done
+
+      - name: Checkout revealui (claim-gates source)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: RevealUIStudio/revealui
+          ref: ${{ inputs.revealui_ref }}
+          path: revealui
+          persist-credentials: false
+
+      - name: Checkout the matrix
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.matrix_repo }}
+          ref: ${{ inputs.matrix_ref }}
+          path: matrix
+          persist-credentials: false
+
+      - name: Read Node and pnpm versions from the matrix
+        id: matrix
+        shell: bash
+        env:
+          ENV_FILE: matrix/fleet-versions.env
+        run: |
+          set -euo pipefail
+          node_version=""
+          pnpm_version=""
+          while IFS='=' read -r key value; do
+            case "$key" in
+              NODE_VERSION) node_version="$value" ;;
+              PNPM_VERSION) pnpm_version="$value" ;;
+            esac
+          done < "$ENV_FILE"
+          for v in "$node_version" "$pnpm_version"; do
+            case "$v" in
+              ''|*[!0-9.]*) echo "::error title=Matrix unreadable::NODE_VERSION and PNPM_VERSION must be dotted versions in fleet-versions.env"; exit 1 ;;
+            esac
+          done
+          echo "node-version=$node_version" >> "$GITHUB_OUTPUT"
+          echo "pnpm-version=$pnpm_version" >> "$GITHUB_OUTPUT"
+          echo "matrix: Node $node_version, pnpm $pnpm_version"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ steps.matrix.outputs.pnpm-version }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ steps.matrix.outputs.node-version }}
+          cache: pnpm
+          cache-dependency-path: revealui/pnpm-lock.yaml
+
+      - name: Install revealui workspace
+        working-directory: revealui
+        run: pnpm install --frozen-lockfile
+
+      - name: Build claim-gates and workspace deps
+        working-directory: revealui
+        run: pnpm --filter @revealui/claim-gates... build
+
+      - name: Run claim gates profile (hard-fail)
+        working-directory: revealui
+        env:
+          PROFILE: ${{ inputs.profile }}
+        run: node packages/claim-gates/dist/cli.js --root "$GITHUB_WORKSPACE/product" --profile "$PROFILE"
